@@ -30,7 +30,7 @@ app = FastAPI(lifespan=lifespan)
 app.add_exception_handler(DomainException, domain_exception_handler)
 
 app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=["127.0.0.1", "nginx"])
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver", "85.198.65.93"])
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
 @app.middleware("http")
