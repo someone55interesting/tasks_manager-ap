@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Тест FastAPI WebSocket</title>
+    <style>
+        body { 
+            font-family: system-ui, -apple-system, sans-serif; 
+            background: #2b2b2b; 
+            color: #f5f5f5; 
+            padding: 30px;
+            max-width: 800px;
+            margin: 0 auto;
+        }
+        h2 { color: #4c8df6; }
+        .input-group { margin-bottom: 15px; }
+        input[type="text"] { 
+            width: 100%; 
+            padding: 12px; 
+            font-size: 14px; 
+            border: 1px solid #555; 
+            border-radius: 6px; 
+            background: #1e1e1e; 
+            color: #fff;
+            box-sizing: border-box;
+        }
+        button { 
+            padding: 12px 24px; 
+            font-size: 14px; 
+            font-weight: bold;
+            border: none; 
+            border-radius: 6px; 
+            background: #1b6ef3; 
+            color: #fff; 
+            cursor: pointer;
+            transition: background 0.2s;
+        }
+        button:hover { background: #4c8df6; }
+        #log { 
+            background: #111; 
+            color: #6dd58c; 
+            padding: 20px; 
+            height: 350px; 
+            overflow-y: auto; 
+            border-radius: 8px; 
+            border: 1px solid #444;
+            font-family: 'Courier New', Courier, monospace; 
+            font-size: 13px;
+            white-space: pre-wrap;
+            line-height: 1.5;
+        }
+    </style>
+</head>
+<body>
+    <h2>Проверка WebSocket соединения</h2>
+    
+    <div class="input-group">
+        <label for="token" style="display:block; margin-bottom: 5px; color: #aaa;">JWT Токен доступа:</label>
+        <input type="text" id="token" placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...">
+    </div>
+    
+    <div class="input-group">
+        <button onclick="connectWS()">Подключиться к WebSocket</button>
+    </div>
+    
+    <hr style="border: 0; border-top: 1px solid #444; margin: 20px 0;">
+    
+    <div id="log">Ожидание подключения...</div>
+
+    <script>
+        let ws;
+        const logDiv = document.getElementById('log');
+
+        function clearLog() {
+            logDiv.innerHTML = '';
+        }
+
+        function log(message, type = 'info') {
+            if (logDiv.innerHTML === 'Ожидание подключения...') clearLog();
+            
+            const p = document.createElement('div');
+            if (type === 'error') p.style.color = '#f2b8b5';
+            if (type === 'success') p.style.color = '#6dd58c';
+            if (type === 'info') p.style.color = '#a8c7fa';
+            
+            p.textContent = `[${new Date().toLocaleTimeString()}] ${message}`;
+            logDiv.appendChild(p);
+            logDiv.scrollTop = logDiv.scrollHeight;
+        }
+
+        function connectWS() {
+            const token = document.getElementById('token').value.trim();
+            if (!token) {
+                alert("Пожалуйста, введите JWT токен из Swagger!");
+                return;
+            }
+
+            // Корректный URL-путь с учетом префикса /ws/ и Query-параметра токена
+            const wsUrl = `ws://localhost/api/v1/ws/?token=${token}`;
+            log(`Попытка подключения к ${wsUrl}...`, 'info');
+
+            // Закрываем старое соединение, если оно было открыто
+            if (ws) ws.close();
+
+            ws = new WebSocket(wsUrl);
+
+            ws.onopen = () => {
+                log("✅ Соединение успешно установлено!", 'success');
+                // Отправляем тестовое сообщение после успешного коннекта
+                ws.send("Hello FastAPI WebSocket!");
+            };
+
+            ws.onmessage = (event) => {
+                log(`📩 Ответ сервера: ${event.data}`, 'success');
+            };
+
+            ws.onclose = (event) => {
+                if (event.code === 1008) {
+                    log(`❌ Доступ закрыт сервером (Код: 1008, Reason: Invalid credentials). Проверьте валидность токена!`, 'error');
+                } else if (event.code === 1006) {
+                    log(`❌ Ошибка соединения (Код: 1006). Проверьте логи Nginx/FastAPI или роутинг.`, 'error');
+                } else {
+                    log(`❌ Соединение закрыто (Код: ${event.code})`, 'error');
+                }
+            };
+
+            ws.onerror = (error) => {
+                log("🚨 Произошла ошибка WebSocket соединения!", 'error');
+            };
+        }
+    </script>
+</body>
+</html>

@@ -1,0 +1,1545 @@
+=== FILE: ./app/core/config.py ===
+# ФАЙЛ: app/core/config.py
+import os
+from pydantic import ConfigDict
+from pydantic_settings import BaseSettings
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+
+class Settings(BaseSettings):
+    model_config = ConfigDict(env_file=os.path.join(BASE_DIR, ".env"), extra="allow")
+    DATABASE_URL: str
+    SYNC_DATABASE_URL: str
+    SECRET_KEY: str
+    ALGORITHM: str
+    ACCESS_TOKEN_EXPIRE_MINUTES: int
+    LOG_LEVEL: str = "INFO"
+    REDIS_URL: str
+    LOG_FILE_PATH: str = os.path.join(BASE_DIR, "logs", "tasks_logger.txt")
+
+settings = Settings()
+
+
+
+=== FILE: ./app/core/logger.py ===
+# ФАЙЛ: app/core/logger.py
+import logging
+from logging.config import dictConfig
+from .config import settings
+
+dictConfig({
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {"default": {"format": "%(asctime)s - %(levelname)s - %(name)s - %(message)s"}},
+    "handlers": {"console": {"class": "logging.StreamHandler", "formatter": "default"}},
+    "root": {"level": settings.LOG_LEVEL, "handlers": ["console"]}
+})
+logger = logging.getLogger("app")
+
+
+
+
+=== FILE: ./app/core/rate_limit.py ===
+# ФАЙЛ: app/core/rate_limit.py
+from fastapi import HTTPException, Request
+from app.infrastructure.cache.redis_service import redis_client
+
+async def rate_limit(key: str, limit: int = 5, window: int = 60):
+    redis_key = f"rate_limit:{key}"
+    count = await redis_client.incr(redis_key)
+    if count == 1: await redis_client.expire(redis_key, window)
+    if count > limit:
+        ttl = await redis_client.ttl(redis_key)
+        raise HTTPException(status_code=429, detail=f"Too many requests. Try again in {ttl} seconds.")
+
+class RateLimiter:
+    def __init__(self, key_prefix: str, limit: int = 5, window: int = 60):
+        self.key_prefix = key_prefix
+        self.limit = limit
+        self.window = window
+    async def __call__(self, request: Request):
+        forwarded = request.headers.get("X-Forwarded-For")
+        client_ip = forwarded.split(",")[0].strip() if forwarded else request.client.host
+        key = f"{self.key_prefix}:{client_ip}"
+        await rate_limit(key=key, limit=self.limit, window=self.window)
+
+
+=== FILE: ./app/__init__.py ===
+
+
+=== FILE: ./app/schemas.py ===
+# ФАЙЛ: app/schemas.py
+from pydantic import BaseModel, ConfigDict
+
+class TaskCreate(BaseModel): title: str; description: str; is_done: bool = False
+class TaskUpdate(BaseModel): title: str | None = None; description: str | None = None; is_done: bool | None = None
+class TaskResponse(BaseModel):
+    id: int; title: str; description: str; is_done: bool; owner_id: int
+    model_config = ConfigDict(from_attributes=True)
+
+class UserCreate(BaseModel): username: str; password: str
+class UserLogin(BaseModel): username: str; password: str
+class Token(BaseModel): access_token: str; token_type: str
+class AttachmentResponse(BaseModel): id: int; task_id: int; original_name: str; stored_name: str; size: int
+
+
+=== FILE: ./app/workers/tasks.py ===
+from app.core.celery import celery_app
+import time
+
+@celery_app.task
+def long_task():
+    print("Task started...")
+    time.sleep(10)
+    print("task finished...")
+    return "Done"
+
+=== FILE: ./app/application/interfaces.py ===
+# ФАЙЛ: app/application/interfaces.py
+from typing import Protocol
+from app.domain.entities import TaskEntity, UserEntity, AttachmentEntity
+
+class TaskRepository(Protocol):
+    async def create(self, task: TaskEntity) -> TaskEntity: ...
+    async def get_by_id(self, task_id: int) -> TaskEntity | None: ...
+    async def get_by_owner(self, owner_id: int, skip: int, limit: int, is_done: bool | None, q: str | None) -> list[TaskEntity]: ...
+    async def update(self, task: TaskEntity) -> TaskEntity: ...
+    async def delete(self, task_id: int) -> None: ...
+    async def add_attachment(self, attachment: AttachmentEntity) -> AttachmentEntity: ...
+
+class UserRepository(Protocol):
+    async def get_by_username(self, username: str) -> UserEntity | None: ...
+    async def get_by_id(self, user_id: int) -> UserEntity | None: ...
+    async def create(self, user: UserEntity) -> UserEntity: ...
+
+class CacheService(Protocol):
+    async def get_tasks(self, cache_key: str) -> str | None: ...
+    async def set_tasks(self, cache_key: str, data: str, ttl: int) -> None: ...
+    async def invalidate_user_tasks(self, user_id: int) -> None: ...
+
+class StorageService(Protocol):
+    async def save_file(self, filename: str, content_generator) -> tuple[str, int]: ...
+
+class PasswordService(Protocol):
+    def hash(self, password: str) -> str: ...
+    def verify(self, plain: str, hashed: str) -> bool: ...
+
+class TokenService(Protocol):
+    def create_access_token(self, data: dict) -> str: ...
+    def decode_token(self, token: str) -> dict: ...
+
+
+=== FILE: ./app/application/use_cases/auth.py ===
+# ФАЙЛ: app/application/use_cases/auth.py
+from dataclasses import dataclass
+from app.domain.entities import UserEntity
+from app.domain.exceptions import UserAlreadyExistsError, InvalidCredentialsError
+from app.application.interfaces import UserRepository, PasswordService, TokenService
+
+@dataclass
+class AuthDTO:
+    username: str
+    password: str
+
+class RegisterUserUseCase:
+    def __init__(self, user_repo: UserRepository, pwd_service: PasswordService):
+        self.user_repo = user_repo
+        self.pwd_service = pwd_service
+
+    async def execute(self, dto: AuthDTO) -> UserEntity:
+        existing = await self.user_repo.get_by_username(dto.username)
+        if existing:
+            raise UserAlreadyExistsError("Username already taken")
+        
+        hashed = self.pwd_service.hash(dto.password)
+        new_user = UserEntity(id=None, username=dto.username, hashed_password=hashed)
+        return await self.user_repo.create(new_user)
+
+class LoginUserUseCase:
+    def __init__(self, user_repo: UserRepository, pwd_service: PasswordService, token_service: TokenService):
+        self.user_repo = user_repo
+        self.pwd_service = pwd_service
+        self.token_service = token_service
+
+    async def execute(self, dto: AuthDTO) -> str:
+        user = await self.user_repo.get_by_username(dto.username)
+        if not user or not self.pwd_service.verify(dto.password, user.hashed_password):
+            raise InvalidCredentialsError("Invalid credentials")
+        
+        return self.token_service.create_access_token({"sub": str(user.id)})
+
+
+=== FILE: ./app/application/use_cases/tasks.py ===
+# ФАЙЛ: app/application/use_cases/tasks.py
+import json
+from dataclasses import dataclass
+from app.domain.entities import TaskEntity, AttachmentEntity
+from app.domain.exceptions import TaskNotFoundError
+from app.application.interfaces import TaskRepository, CacheService, StorageService
+
+@dataclass
+class CreateTaskDTO:
+    title: str; description: str; is_done: bool; owner_id: int
+
+@dataclass
+class UpdateTaskDTO:
+    task_id: int; user_id: int
+    title: str | None = None; description: str | None = None; is_done: bool | None = None
+
+class TaskUseCases:
+    def __init__(self, task_repo: TaskRepository, cache: CacheService, storage: StorageService):
+        self.task_repo = task_repo; self.cache = cache; self.storage = storage
+
+    async def create_task(self, dto: CreateTaskDTO) -> TaskEntity:
+        task = TaskEntity(id=None, title=dto.title, description=dto.description, is_done=dto.is_done, owner_id=dto.owner_id)
+        saved = await self.task_repo.create(task)
+        await self.cache.invalidate_user_tasks(dto.owner_id)
+        return saved
+
+    async def get_tasks(self, user_id: int, skip: int, limit: int, is_done: bool | None, q: str | None) -> list[dict]:
+        cache_key = f"user:{user_id}:tasks:{skip}:{limit}:{is_done}:{q}"
+        cached = await self.cache.get_tasks(cache_key)
+        if cached: return json.loads(cached)
+        
+        tasks = await self.task_repo.get_by_owner(user_id, skip, limit, is_done, q)
+        tasks_data = [{"id": t.id, "title": t.title, "description": t.description, "is_done": t.is_done, "owner_id": t.owner_id} for t in tasks]
+        await self.cache.set_tasks(cache_key, json.dumps(tasks_data), ttl=300)
+        return tasks_data
+
+    async def get_task(self, task_id: int, user_id: int) -> TaskEntity:
+        task = await self.task_repo.get_by_id(task_id)
+        if not task: raise TaskNotFoundError("Task not found")
+        task.check_ownership(user_id)
+        return task
+
+    async def update_task(self, dto: UpdateTaskDTO) -> TaskEntity:
+        task = await self.get_task(dto.task_id, dto.user_id)
+        if dto.title is not None: task.title = dto.title
+        if dto.description is not None: task.description = dto.description
+        if dto.is_done is not None: task.is_done = dto.is_done
+        
+        updated = await self.task_repo.update(task)
+        await self.cache.invalidate_user_tasks(dto.user_id)
+        return updated
+
+    async def delete_task(self, task_id: int, user_id: int) -> None:
+        task = await self.get_task(task_id, user_id)
+        await self.task_repo.delete(task.id)
+        await self.cache.invalidate_user_tasks(user_id)
+
+    async def upload_attachment(self, task_id: int, user_id: int, filename: str, file_generator) -> AttachmentEntity:
+        task = await self.get_task(task_id, user_id)
+        stored_name, size = await self.storage.save_file(filename, file_generator)
+        attachment = AttachmentEntity(id=None, task_id=task.id, original_name=filename, stored_name=stored_name, size=size)
+        return await self.task_repo.add_attachment(attachment)
+
+
+=== FILE: ./app/main.py ===
+# ФАЙЛ: app/main.py
+from fastapi import FastAPI, Request, APIRouter
+from contextlib import asynccontextmanager
+import time
+import uuid
+from fastapi.staticfiles import StaticFiles
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.middleware.cors import CORSMiddleware
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+from app.core.logger import logger
+from app.infrastructure.cache.redis_service import redis_client
+from app.presentation.api import tasks, auth, echo, websocket
+from app.presentation.exceptions import domain_exception_handler
+from app.domain.exceptions import DomainException
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    try:
+        await redis_client.ping()
+        logger.info("Redis connection established")
+    except Exception as e:
+        logger.exception(f"Failed to connect to Redis: {e}")
+    yield
+    await redis_client.aclose()
+
+app = FastAPI(lifespan=lifespan)
+
+# Регистрация глобального обработчика доменных ошибок
+app.add_exception_handler(DomainException, domain_exception_handler)
+
+app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=["127.0.0.1", "nginx"])
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
+app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-XSS-Protection"] = "1; mode=block"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return response
+
+@app.middleware("http")
+async def logging_middleware(request: Request, call_next):
+    request_id = str(uuid.uuid4())
+    start_time = time.time()
+    try: response = await call_next(request)
+    except Exception:
+        logger.exception(f"request_id={request_id} Unhandled exception {request.method} {request.url.path}")
+        raise
+    
+    process_time = time.time() - start_time
+    logger.info(f"request_id={request_id} {request.method} {request.url.path} query={dict(request.query_params)} status={response.status_code} time={process_time:.4f}s")
+    response.headers["X-Request-ID"] = request_id
+    return response
+
+# Версионирование API! (Best practice 2026)
+api_v1_router = APIRouter(prefix="/api/v1")
+api_v1_router.include_router(tasks.router)
+api_v1_router.include_router(auth.router)
+api_v1_router.include_router(echo.router)
+api_v1_router.include_router(websocket.router)
+
+app.include_router(api_v1_router)
+
+app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
+
+
+=== FILE: ./app/infrastructure/background/celery_app.py ===
+# ФАЙЛ: app/infrastructure/background/celery_app.py
+from celery import Celery
+from app.core.config import settings
+import time
+import os
+from app.core.logger import logger
+
+celery_app = Celery("task_manager", broker=settings.REDIS_URL, backend=settings.REDIS_URL)
+celery_app.conf.update(task_serializer="json", result_serializer="json", accept_content=["json"], timezone="UTC", enable_utc=True)
+
+@celery_app.task
+def long_task():
+    print("Task started...")
+    time.sleep(10)
+    print("task finished...")
+    return "Done"
+
+
+=== FILE: ./app/infrastructure/background/fastapi_tasks.py ===
+# ФАЙЛ: app/infrastructure/background/fastapi_tasks.py
+from app.core.config import settings
+from app.core.logger import logger
+import os
+
+def save_tasks_log(task_id: int, user_id: int):
+    try:
+        os.makedirs(os.path.dirname(settings.LOG_FILE_PATH), exist_ok=True)
+        with open(settings.LOG_FILE_PATH, "a") as file:
+            file.write(f"Task {task_id} created by user {user_id}\n")
+    except Exception:
+        logger.exception("Error writing task log")
+
+=== FILE: ./app/infrastructure/websocket/manager.py ===
+
+# ФАЙЛ: app/infrastructure/websocket/manager.py
+from fastapi import WebSocket
+
+class ConnectionManager:
+    def __init__(self): self.active_connections: list[WebSocket] = []
+    async def connect(self, websocket: WebSocket):
+        await websocket.accept()
+        self.active_connections.append(websocket)
+    def disconnect(self, websocket: WebSocket):
+        if websocket in self.active_connections: self.active_connections.remove(websocket)
+    async def broadcast(self, message: str):
+        dead_connections = []
+        for connection in self.active_connections:
+            try: await connection.send_text(message)
+            except Exception: dead_connections.append(connection)
+        for connection in dead_connections: self.disconnect(connection)
+
+manager = ConnectionManager()
+
+
+=== FILE: ./app/infrastructure/cache/redis_service.py ===
+# ФАЙЛ: app/infrastructure/cache/redis_service.py
+import redis.asyncio as redis
+from app.core.config import settings
+from app.core.logger import logger
+from app.application.interfaces import CacheService
+
+redis_client = redis.Redis.from_url(settings.REDIS_URL, decode_responses=True)
+
+class RedisCacheService(CacheService):
+    async def get_tasks(self, cache_key: str) -> str | None:
+        val = await redis_client.get(cache_key)
+        if val: logger.info(f"Cache HIT: {cache_key}")
+        else: logger.info(f"Cache MISS: {cache_key}")
+        return val
+
+    async def set_tasks(self, cache_key: str, data: str, ttl: int) -> None:
+        await redis_client.set(cache_key, data, ex=ttl)
+        logger.info(f"Cache SET: {cache_key}")
+
+    async def invalidate_user_tasks(self, user_id: int) -> None:
+        pattern = f"user:{user_id}:tasks:*"
+        keys = [key async for key in redis_client.scan_iter(match=pattern)]
+        if keys:
+            await redis_client.delete(*keys)
+            logger.info(f"Cache invalidated for user {user_id}. Cleared {len(keys)} keys.")
+
+
+=== FILE: ./app/infrastructure/security/jwt_auth.py ===
+# ФАЙЛ: app/infrastructure/security/jwt_auth.py
+from datetime import datetime, timedelta, timezone
+from jose import JWTError, jwt
+from pwdlib import PasswordHash
+from app.core.config import settings
+from app.application.interfaces import PasswordService, TokenService
+
+password_hash = PasswordHash.recommended()
+
+class PasslibPasswordService(PasswordService):
+    def hash(self, password: str) -> str: return password_hash.hash(password)
+    def verify(self, plain: str, hashed: str) -> bool: return password_hash.verify(plain, hashed)
+
+class JoseTokenService(TokenService):
+    def create_access_token(self, data: dict) -> str:
+        to_encode = data.copy()
+        expire = datetime.now(timezone.utc) + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+        to_encode.update({"exp": expire})
+        return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
+    
+    def decode_token(self, token: str) -> dict:
+        return jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+
+
+=== FILE: ./app/infrastructure/storage/local_storage.py ===
+# ФАЙЛ: app/infrastructure/storage/local_storage.py
+import os
+import uuid
+import aiofiles
+from app.application.interfaces import StorageService
+from app.domain.exceptions import InvalidFileSignatureError, FileTooLargeError
+
+UPLOAD_DIR = "uploads"
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+MAX_FILE_SIZE = 5 * 1024 * 1024
+
+MAGIC_BYTES = {
+    "png": b"\x89PNG\r\n\x1a\n",
+    "jpg": b"\xff\xd8\xff",
+    "jpeg": b"\xff\xd8\xff",
+    "webp": b"RIFF",
+}
+
+class LocalStorageService(StorageService):
+    def _validate_magic(self, ext: str, header: bytes) -> bool:
+        if ext == "png": return header.startswith(MAGIC_BYTES["png"])
+        if ext in ("jpg", "jpeg"): return header.startswith(MAGIC_BYTES["jpg"])
+        if ext == "webp": return header[:4] == MAGIC_BYTES["webp"] and header[8:12] == b"WEBP"
+        return False
+
+    async def save_file(self, filename: str, file_obj) -> tuple[str, int]:
+        ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+        if ext not in MAGIC_BYTES:
+            raise InvalidFileSignatureError("Extension not allowed")
+        
+        # Чтение хидера для magic bytes (передаем асинхронный генератор из роутера или читаем из file_obj)
+        header = await file_obj.read(12)
+        await file_obj.seek(0)
+        
+        if not self._validate_magic(ext, header):
+            raise InvalidFileSignatureError("Invalid file signature")
+
+        stored_name = f"{uuid.uuid4()}.{ext}"
+        file_path = os.path.join(UPLOAD_DIR, stored_name)
+        total_size = 0
+        chunk_size = 64 * 1024
+
+        async with aiofiles.open(file_path, "wb") as buffer:
+            while True:
+                chunk = await file_obj.read(chunk_size)
+                if not chunk: break
+                total_size += len(chunk)
+                if total_size > MAX_FILE_SIZE:
+                    break
+                await buffer.write(chunk)
+
+        if total_size > MAX_FILE_SIZE:
+            os.remove(file_path)
+            raise FileTooLargeError("File exceeds 5MB")
+
+        return stored_name, total_size
+
+
+=== FILE: ./app/infrastructure/db/models.py ===
+# ФАЙЛ: app/infrastructure/db/models.py
+from sqlalchemy import Column, Integer, String, Boolean, ForeignKey
+from sqlalchemy.orm import relationship
+from .database import Base
+
+class User(Base):
+    __tablename__ = "users"
+    id = Column(Integer, primary_key=True, index=True)
+    username = Column(String, unique=True, nullable=False)
+    hashed_password = Column(String, nullable=False)
+    tasks = relationship("Task", back_populates="owner")
+
+class Task(Base):
+    __tablename__ = "tasks"
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String, nullable=False)
+    description = Column(String, nullable=False)
+    is_done = Column(Boolean, default=False, nullable=False)
+    owner_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    owner = relationship("User", back_populates="tasks")
+    attachments = relationship("Attachment", back_populates="task", cascade="all, delete-orphan")
+
+class Attachment(Base):
+    __tablename__ = "attachments"
+    id = Column(Integer, primary_key=True, index=True)
+    task_id = Column(Integer, ForeignKey("tasks.id"), nullable=False)
+    stored_name = Column(String, nullable=False)
+    original_name = Column(String, nullable=False)
+    size = Column(Integer, nullable=False)
+    task = relationship("Task", back_populates="attachments")
+
+
+=== FILE: ./app/infrastructure/db/database.py ===
+
+# ФАЙЛ: app/infrastructure/db/database.py
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
+from sqlalchemy.orm import declarative_base
+from app.core.config import settings
+
+engine = create_async_engine(settings.DATABASE_URL, echo=True)
+SessionLocal = async_sessionmaker(bind=engine, expire_on_commit=False, class_=AsyncSession)
+Base = declarative_base()
+
+async def get_db():
+    async with SessionLocal() as db:
+        yield db
+
+
+=== FILE: ./app/infrastructure/db/repositories.py ===
+# ФАЙЛ: app/infrastructure/db/repositories.py
+from sqlalchemy import select, desc
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+from app.domain.entities import UserEntity, TaskEntity, AttachmentEntity
+from app.application.interfaces import UserRepository, TaskRepository
+from .models import User, Task, Attachment
+
+class SQLAlchemyUserRepository(UserRepository):
+    def __init__(self, session: AsyncSession): self.session = session
+
+    async def get_by_username(self, username: str) -> UserEntity | None:
+        res = await self.session.execute(select(User).where(User.username == username))
+        user = res.scalar_one_or_none()
+        return UserEntity(id=user.id, username=user.username, hashed_password=user.hashed_password) if user else None
+
+    async def get_by_id(self, user_id: int) -> UserEntity | None:
+        res = await self.session.execute(select(User).where(User.id == user_id))
+        user = res.scalar_one_or_none()
+        return UserEntity(id=user.id, username=user.username, hashed_password=user.hashed_password) if user else None
+
+    async def create(self, user: UserEntity) -> UserEntity:
+        db_user = User(username=user.username, hashed_password=user.hashed_password)
+        self.session.add(db_user)
+        await self.session.commit()
+        await self.session.refresh(db_user)
+        user.id = db_user.id
+        return user
+
+class SQLAlchemyTaskRepository(TaskRepository):
+    def __init__(self, session: AsyncSession): self.session = session
+
+    async def create(self, task: TaskEntity) -> TaskEntity:
+        db_task = Task(title=task.title, description=task.description, is_done=task.is_done, owner_id=task.owner_id)
+        self.session.add(db_task)
+        await self.session.commit()
+        await self.session.refresh(db_task)
+        task.id = db_task.id
+        return task
+
+    async def get_by_id(self, task_id: int) -> TaskEntity | None:
+        res = await self.session.execute(select(Task).options(selectinload(Task.attachments)).where(Task.id == task_id))
+        t = res.scalar_one_or_none()
+        if not t: return None
+        atts = [AttachmentEntity(id=a.id, task_id=a.task_id, original_name=a.original_name, stored_name=a.stored_name, size=a.size) for a in t.attachments]
+        return TaskEntity(id=t.id, title=t.title, description=t.description, is_done=t.is_done, owner_id=t.owner_id, attachments=atts)
+
+    async def get_by_owner(self, owner_id: int, skip: int, limit: int, is_done: bool | None, q: str | None) -> list[TaskEntity]:
+        query = select(Task).where(Task.owner_id == owner_id)
+        if is_done is not None: query = query.where(Task.is_done == is_done)
+        if q: query = query.where(Task.title.ilike(f"%{q}%"))
+        query = query.order_by(desc(Task.id)).offset(skip).limit(limit) if limit else query.order_by(desc(Task.id)).offset(skip)
+        res = await self.session.execute(query)
+        db_tasks = res.scalars().all()
+        return [TaskEntity(id=t.id, title=t.title, description=t.description, is_done=t.is_done, owner_id=t.owner_id) for t in db_tasks]
+
+    async def update(self, task: TaskEntity) -> TaskEntity:
+        res = await self.session.execute(select(Task).where(Task.id == task.id))
+        db_task = res.scalar_one()
+        db_task.title = task.title
+        db_task.description = task.description
+        db_task.is_done = task.is_done
+        await self.session.commit()
+        return task
+
+    async def delete(self, task_id: int) -> None:
+        res = await self.session.execute(select(Task).where(Task.id == task_id))
+        db_task = res.scalar_one()
+        await self.session.delete(db_task)
+        await self.session.commit()
+
+    async def add_attachment(self, attachment: AttachmentEntity) -> AttachmentEntity:
+        db_att = Attachment(task_id=attachment.task_id, stored_name=attachment.stored_name, original_name=attachment.original_name, size=attachment.size)
+        self.session.add(db_att)
+        await self.session.commit()
+        await self.session.refresh(db_att)
+        attachment.id = db_att.id
+        return attachment
+
+
+=== FILE: ./app/domain/exceptions.py ===
+# ФАЙЛ: app/domain/exceptions.py
+class DomainException(Exception): pass
+class TaskNotFoundError(DomainException): pass
+class AccessDeniedError(DomainException): pass
+class InvalidFileSignatureError(DomainException): pass
+class FileTooLargeError(DomainException): pass
+class UserAlreadyExistsError(DomainException): pass
+class InvalidCredentialsError(DomainException): pass
+
+=== FILE: ./app/domain/entities.py ===
+# ФАЙЛ: app/domain/entities.py
+from dataclasses import dataclass, field
+from .exceptions import AccessDeniedError
+
+@dataclass(slots=True)
+class UserEntity:
+    id: int | None
+    username: str
+    hashed_password: str
+
+@dataclass(slots=True)
+class AttachmentEntity:
+    id: int | None
+    task_id: int
+    original_name: str
+    stored_name: str
+    size: int
+
+@dataclass(slots=True)
+class TaskEntity:
+    id: int | None
+    title: str
+    description: str
+    is_done: bool
+    owner_id: int
+    attachments: list[AttachmentEntity] = field(default_factory=list)
+
+    def check_ownership(self, user_id: int) -> None:
+        if self.owner_id != user_id:
+            raise AccessDeniedError("Access denied")
+
+
+=== FILE: ./app/presentation/api/auth.py ===
+# ФАЙЛ: app/presentation/api/auth.py
+from typing import Annotated
+from fastapi import APIRouter, Depends
+from fastapi.security import OAuth2PasswordRequestForm
+from app.schemas import UserCreate, Token
+from app.presentation.dependencies import UserRepoDep, PwdServiceDep, TokenServiceDep
+from app.application.use_cases.auth import RegisterUserUseCase, LoginUserUseCase, AuthDTO
+from app.core.rate_limit import RateLimiter
+
+router = APIRouter(prefix="/auth", tags=["Auth"])
+
+@router.post("/register")
+async def register(user: UserCreate, repo: UserRepoDep, pwd: PwdServiceDep):
+    uc = RegisterUserUseCase(repo, pwd)
+    # try..except больше нет, работает глобальный обработчик!
+    new_user = await uc.execute(AuthDTO(username=user.username, password=user.password))
+    return {"id": new_user.id, "username": new_user.username}
+
+@router.post("/login", response_model=Token, dependencies=[Depends(RateLimiter("login", limit=5, window=60))])
+async def login(repo: UserRepoDep, pwd: PwdServiceDep, tk: TokenServiceDep, form_data: Annotated[OAuth2PasswordRequestForm, Depends()]):
+    uc = LoginUserUseCase(repo, pwd, tk)
+    token = await uc.execute(AuthDTO(username=form_data.username, password=form_data.password))
+    return {"access_token": token, "token_type": "bearer"}
+
+
+=== FILE: ./app/presentation/api/tasks.py ===
+# ФАЙЛ: app/presentation/api/tasks.py
+from fastapi import APIRouter, Query, UploadFile, File, BackgroundTasks
+from app.schemas import TaskCreate, TaskUpdate, TaskResponse, AttachmentResponse
+from app.presentation.dependencies import CurrentUser, TaskUCDep
+from app.application.use_cases.tasks import CreateTaskDTO, UpdateTaskDTO
+from app.infrastructure.background.celery_app import long_task
+from app.infrastructure.background.fastapi_tasks import save_tasks_log
+
+router = APIRouter(prefix="/tasks", tags=["Tasks"])
+
+@router.post("/test-celery")
+async def task_celery():
+    long_task.delay()
+    return {"message": "Task Send to Celery"}
+
+@router.post("/", response_model=TaskResponse)
+async def create_task(task: TaskCreate, bg_tasks: BackgroundTasks, current_user: CurrentUser, uc: TaskUCDep):
+    new_task = await uc.create_task(CreateTaskDTO(title=task.title, description=task.description, is_done=task.is_done, owner_id=current_user.id))
+    bg_tasks.add_task(save_tasks_log, new_task.id, current_user.id)
+    return new_task
+
+@router.get("/", response_model=list[TaskResponse])
+async def get_tasks(
+    current_user: CurrentUser, uc: TaskUCDep,
+    skip: int = Query(0, ge=0), limit: int = Query(10, ge=1, le=100), is_done: bool | None = None, q: str | None = None
+):
+    return await uc.get_tasks(current_user.id, skip, limit, is_done, q)
+
+@router.get("/{task_id}", response_model=TaskResponse)
+async def get_task(task_id: int, current_user: CurrentUser, uc: TaskUCDep):
+    # try..except больше нет, работает глобальный обработчик!
+    return await uc.get_task(task_id, current_user.id)
+
+@router.put("/{task_id}", response_model=TaskResponse)
+async def update_task(task_id: int, task: TaskUpdate, current_user: CurrentUser, uc: TaskUCDep):
+    return await uc.update_task(UpdateTaskDTO(task_id=task_id, user_id=current_user.id, title=task.title, description=task.description, is_done=task.is_done))
+
+@router.delete("/{task_id}")
+async def delete_task(task_id: int, current_user: CurrentUser, uc: TaskUCDep):
+    await uc.delete_task(task_id, current_user.id)
+    return {"message": "Task deleted"}
+
+@router.post("/{task_id}/upload", response_model=AttachmentResponse)
+async def upload_file(task_id: int, current_user: CurrentUser, uc: TaskUCDep, file: UploadFile = File(...)):
+    return await uc.upload_attachment(task_id, current_user.id, file.filename, file)
+
+
+=== FILE: ./app/presentation/api/echo.py ===
+# ФАЙЛ: app/presentation/api/echo.py
+import asyncio
+from fastapi import APIRouter, Query
+from app.presentation.dependencies import CurrentUser, TaskRepoDep
+from app.schemas import TaskResponse
+
+router = APIRouter(prefix="/echo", tags=["Echo"])
+
+@router.get("/sleep-and-echo")
+async def sleep_tree_seconds(text: str="hello"):
+    await asyncio.sleep(10)
+    return {"echo": text, "waited": 10}
+
+@router.get("/tasks", response_model=list[TaskResponse])
+async def get_tasks(
+    current_user: CurrentUser, repo: TaskRepoDep,
+    skip: int = Query(0, ge=0), limit: int = Query(0, ge=1, le=20), is_done: bool | None=None, q: str | None=None
+):
+    return await repo.get_by_owner(current_user.id, skip, limit, is_done, q)
+
+
+=== FILE: ./app/presentation/api/websocket.py ===
+# ФАЙЛ: app/presentation/api/websocket.py
+from fastapi import APIRouter, WebSocket, Depends
+from app.infrastructure.websocket.manager import manager
+from app.presentation.dependencies import get_ws_current_user
+from app.domain.entities import UserEntity
+
+router = APIRouter(prefix="/ws", tags=["Websocket"])
+
+@router.websocket("/")
+async def websocket_endpoint(websocket: WebSocket, current_user: UserEntity | None = Depends(get_ws_current_user)):
+    # Защита WebSockets. Без правильного токена в параметрах (?token=...) мы отвергаем соединение.
+    if current_user is None:
+        await websocket.close(code=1008, reason="Invalid credentials")
+        return
+        
+    await manager.connect(websocket)
+    try:
+        while True:
+            data = await websocket.receive_text()
+            # Добавили небольшую отладочную информацию
+            await websocket.send_text(f"[{current_user.username}]: {data}")
+    except Exception:
+        manager.disconnect(websocket)
+
+
+=== FILE: ./app/presentation/exceptions.py ===
+# ФАЙЛ: app/presentation/exceptions.py
+from fastapi import Request
+from fastapi.responses import JSONResponse
+
+# Импортируем ТОЛЬКО доменные ошибки из слоя Domain
+from app.domain.exceptions import (
+    DomainException, 
+    TaskNotFoundError, 
+    AccessDeniedError, 
+    InvalidFileSignatureError, 
+    FileTooLargeError, 
+    UserAlreadyExistsError, 
+    InvalidCredentialsError
+)
+
+async def domain_exception_handler(request: Request, exc: DomainException):
+    if isinstance(exc, TaskNotFoundError):
+        status_code = 404
+    elif isinstance(exc, AccessDeniedError):
+        status_code = 403
+    elif isinstance(exc, InvalidCredentialsError):
+        status_code = 401
+    elif isinstance(exc, (InvalidFileSignatureError, FileTooLargeError, UserAlreadyExistsError)):
+        status_code = 400
+    else:
+        status_code = 400
+        
+    return JSONResponse(status_code=status_code, content={"detail": str(exc)})
+
+
+=== FILE: ./app/presentation/dependencies.py ===
+# ФАЙЛ: app/presentation/dependencies.py
+from typing import Annotated
+from fastapi import Depends, HTTPException, Query
+from fastapi.security import OAuth2PasswordBearer
+from sqlalchemy.ext.asyncio import AsyncSession
+from jose import JWTError
+
+from app.infrastructure.db.database import get_db
+from app.infrastructure.db.repositories import SQLAlchemyUserRepository, SQLAlchemyTaskRepository
+from app.infrastructure.cache.redis_service import RedisCacheService
+from app.infrastructure.storage.local_storage import LocalStorageService
+from app.infrastructure.security.jwt_auth import PasslibPasswordService, JoseTokenService
+from app.application.use_cases.tasks import TaskUseCases
+from app.domain.entities import UserEntity
+
+# Обратите внимание, что URL токена теперь учитывает версию API (v1)
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
+
+def get_user_repo(db: AsyncSession = Depends(get_db)): return SQLAlchemyUserRepository(db)
+def get_task_repo(db: AsyncSession = Depends(get_db)): return SQLAlchemyTaskRepository(db)
+def get_cache_service(): return RedisCacheService()
+def get_storage_service(): return LocalStorageService()
+def get_pwd_service(): return PasslibPasswordService()
+def get_token_service(): return JoseTokenService()
+
+def get_task_uc(repo=Depends(get_task_repo), cache=Depends(get_cache_service), storage=Depends(get_storage_service)):
+    return TaskUseCases(repo, cache, storage)
+
+# --- ANNOTATED ТИПЫ (Python 3.11+) ---
+UserRepoDep = Annotated[SQLAlchemyUserRepository, Depends(get_user_repo)]
+TaskRepoDep = Annotated[SQLAlchemyTaskRepository, Depends(get_task_repo)]
+PwdServiceDep = Annotated[PasslibPasswordService, Depends(get_pwd_service)]
+TokenServiceDep = Annotated[JoseTokenService, Depends(get_token_service)]
+TaskUCDep = Annotated[TaskUseCases, Depends(get_task_uc)]
+
+# ИСПРАВЛЕНО: Аргумент с дефолтным значением (token) перенесен в самый конец
+async def get_current_user(
+    user_repo: UserRepoDep, 
+    token_service: TokenServiceDep,
+    token: str = Depends(oauth2_scheme)
+) -> UserEntity:
+    credentials_exception = HTTPException(status_code=401, detail="Could not validate credentials")
+    try:
+        payload = token_service.decode_token(token)
+        user_id = payload.get("sub")
+        if user_id is None: raise credentials_exception
+    except JWTError: raise credentials_exception
+    
+    user = await user_repo.get_by_id(int(user_id))
+    if user is None: raise credentials_exception
+    return user
+
+CurrentUser = Annotated[UserEntity, Depends(get_current_user)]
+
+# Зависимость для безопасного WebSocket-соединения
+# ИСПРАВЛЕНО: Аргумент с дефолтным значением (token) перенесен в самый конец
+async def get_ws_current_user(
+    user_repo: UserRepoDep, 
+    token_service: TokenServiceDep,
+    token: str = Query(...)
+) -> UserEntity | None:
+    try:
+        payload = token_service.decode_token(token)
+        user_id = payload.get("sub")
+        if user_id is None: return None
+        return await user_repo.get_by_id(int(user_id))
+    except Exception:
+        return None
+
+
+=== FILE: ./pytest.ini ===
+# ФАЙЛ: ./pytest.ini
+[pytest]
+asyncio_mode = auto
+asyncio_default_fixture_loop_scope = function
+testpaths = tests
+python_files = test_*.py
+python_classes = Test*
+python_functions = test_*
+filterwarnings =
+    ignore::DeprecationWarning
+
+
+=== FILE: ./alembic.ini ===
+# A generic, single database configuration.
+
+[alembic]
+# path to migration scripts.
+# this is typically a path given in POSIX (e.g. forward slashes)
+# format, relative to the token %(here)s which refers to the location of this
+# ini file
+script_location = %(here)s/alembic
+
+# template used to generate migration file names; The default value is %%(rev)s_%%(slug)s
+# Uncomment the line below if you want the files to be prepended with date and time
+# see https://alembic.sqlalchemy.org/en/latest/tutorial.html#editing-the-ini-file
+# for all available tokens
+# file_template = %%(year)d_%%(month).2d_%%(day).2d_%%(hour).2d%%(minute).2d-%%(rev)s_%%(slug)s
+# Or organize into date-based subdirectories (requires recursive_version_locations = true)
+# file_template = %%(year)d/%%(month).2d/%%(day).2d_%%(hour).2d%%(minute).2d_%%(second).2d_%%(rev)s_%%(slug)s
+
+# sys.path path, will be prepended to sys.path if present.
+# defaults to the current working directory.  for multiple paths, the path separator
+# is defined by "path_separator" below.
+prepend_sys_path = .
+
+
+# timezone to use when rendering the date within the migration file
+# as well as the filename.
+# If specified, requires the tzdata library which can be installed by adding
+# `alembic[tz]` to the pip requirements.
+# string value is passed to ZoneInfo()
+# leave blank for localtime
+# timezone =
+
+# max length of characters to apply to the "slug" field
+# truncate_slug_length = 40
+
+# set to 'true' to run the environment during
+# the 'revision' command, regardless of autogenerate
+# revision_environment = false
+
+# set to 'true' to allow .pyc and .pyo files without
+# a source .py file to be detected as revisions in the
+# versions/ directory
+# sourceless = false
+
+# version location specification; This defaults
+# to <script_location>/versions.  When using multiple version
+# directories, initial revisions must be specified with --version-path.
+# The path separator used here should be the separator specified by "path_separator"
+# below.
+# version_locations = %(here)s/bar:%(here)s/bat:%(here)s/alembic/versions
+
+# path_separator; This indicates what character is used to split lists of file
+# paths, including version_locations and prepend_sys_path within configparser
+# files such as alembic.ini.
+# The default rendered in new alembic.ini files is "os", which uses os.pathsep
+# to provide os-dependent path splitting.
+#
+# Note that in order to support legacy alembic.ini files, this default does NOT
+# take place if path_separator is not present in alembic.ini.  If this
+# option is omitted entirely, fallback logic is as follows:
+#
+# 1. Parsing of the version_locations option falls back to using the legacy
+#    "version_path_separator" key, which if absent then falls back to the legacy
+#    behavior of splitting on spaces and/or commas.
+# 2. Parsing of the prepend_sys_path option falls back to the legacy
+#    behavior of splitting on spaces, commas, or colons.
+#
+# Valid values for path_separator are:
+#
+# path_separator = :
+# path_separator = ;
+# path_separator = space
+# path_separator = newline
+#
+# Use os.pathsep. Default configuration used for new projects.
+path_separator = os
+
+# set to 'true' to search source files recursively
+# in each "version_locations" directory
+# new in Alembic version 1.10
+# recursive_version_locations = false
+
+# the output encoding used when revision files
+# are written from script.py.mako
+# output_encoding = utf-8
+
+# database URL.  This is consumed by the user-maintained env.py script only.
+# other means of configuring database URLs may be customized within the env.py
+# file.
+sqlalchemy.url = postgresql+psycopg2://postgres:password@localhost:5432/task_db
+
+
+[post_write_hooks]
+# post_write_hooks defines scripts or Python functions that are run
+# on newly generated revision scripts.  See the documentation for further
+# detail and examples
+
+# format using "black" - use the console_scripts runner, against the "black" entrypoint
+# hooks = black
+# black.type = console_scripts
+# black.entrypoint = black
+# black.options = -l 79 REVISION_SCRIPT_FILENAME
+
+# lint with attempts to fix using "ruff" - use the module runner, against the "ruff" module
+# hooks = ruff
+# ruff.type = module
+# ruff.module = ruff
+# ruff.options = check --fix REVISION_SCRIPT_FILENAME
+
+# Alternatively, use the exec runner to execute a binary found on your PATH
+# hooks = ruff
+# ruff.type = exec
+# ruff.executable = ruff
+# ruff.options = check --fix REVISION_SCRIPT_FILENAME
+
+# Logging configuration.  This is also consumed by the user-maintained
+# env.py script only.
+[loggers]
+keys = root,sqlalchemy,alembic
+
+[handlers]
+keys = console
+
+[formatters]
+keys = generic
+
+[logger_root]
+level = WARNING
+handlers = console
+qualname =
+
+[logger_sqlalchemy]
+level = WARNING
+handlers =
+qualname = sqlalchemy.engine
+
+[logger_alembic]
+level = INFO
+handlers =
+qualname = alembic
+
+[handler_console]
+class = StreamHandler
+args = (sys.stderr,)
+level = NOTSET
+formatter = generic
+
+[formatter_generic]
+format = %(levelname)-5.5s [%(name)s] %(message)s
+datefmt = %H:%M:%S
+
+
+=== FILE: ./Dockerfile ===
+FROM python:3.13.2-slim
+
+WORKDIR /app
+
+COPY requirements.txt .
+
+RUN pip install --no-cache-dir -r requirements.txt
+
+RUN useradd -m appuser
+
+COPY app ./app
+COPY alembic ./alembic
+COPY alembic.ini .
+
+RUN mkdir uploads
+RUN mkdir logs
+
+RUN chown -R appuser:appuser /app
+
+USER appuser
+
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+
+=== FILE: ./tests/conftest.py ===
+# ФАЙЛ: ./tests/conftest.py
+import pytest
+import pytest_asyncio
+from httpx import AsyncClient, ASGITransport
+import sqlalchemy
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
+from unittest.mock import patch
+import fakeredis.aioredis
+
+from app.main import app
+from app.infrastructure.db.database import Base, get_db
+
+# 1. Настройка изолированной тестовой БД (SQLite in-memory)
+SQLALCHEMY_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
+
+engine_test = create_async_engine(
+    SQLALCHEMY_DATABASE_URL,
+    connect_args={"check_same_thread": False},
+    poolclass=sqlalchemy.pool.StaticPool, # Важно для SQLite в памяти!
+)
+TestingSessionLocal = async_sessionmaker(
+    autocommit=False, autoflush=False, bind=engine_test, class_=AsyncSession, expire_on_commit=False
+)
+
+# 2. Фикстура для базы данных (Создает таблицы перед каждым тестом и удаляет после)
+@pytest_asyncio.fixture(scope="function")
+async def db_session():
+    async with engine_test.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    
+    async with TestingSessionLocal() as session:
+        yield session
+        
+    async with engine_test.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+
+# 3. Фикстура для подмены зависимостей (Dependency Override) в FastAPI
+@pytest_asyncio.fixture(scope="function")
+async def client(db_session):
+    # Подменяем зависимость get_db на нашу тестовую сессию
+    async def override_get_db():
+        yield db_session
+
+    app.dependency_overrides[get_db] = override_get_db
+
+    # Подменяем настоящий Redis на FakeRedis, чтобы тесты не зависели от Docker
+    fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    
+    # Мокаем Redis во всех местах, где он используется напрямую
+    with patch("app.infrastructure.cache.redis_service.redis_client", fake_redis), \
+         patch("app.core.rate_limit.redis_client", fake_redis), \
+         patch("app.main.redis_client", fake_redis):
+         
+        # ASGITransport нужен для корректного тестирования FastAPI через httpx
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            yield ac
+            
+    app.dependency_overrides.clear()
+
+# 4. Вспомогательная фикстура: авторизованный клиент
+@pytest_asyncio.fixture(scope="function")
+async def authorized_client(client: AsyncClient):
+    # Регистрируем пользователя
+    user_data = {"username": "testuser", "password": "securepassword"}
+    await client.post("/auth/register", json=user_data)
+    
+    # Логинимся
+    login_response = await client.post(
+        "/auth/login", 
+        data={"username": "testuser", "password": "securepassword"}
+    )
+    token = login_response.json()["access_token"]
+    
+    # Добавляем токен в заголовки клиента
+    client.headers = {"Authorization": f"Bearer {token}"}
+    return client
+
+
+=== FILE: ./tests/test_auth.py ===
+ # ФАЙЛ: ./tests/test_auth.py
+import pytest
+from httpx import AsyncClient
+
+async def test_register_user_success(client: AsyncClient):
+    response = await client.post(
+        "/api/v1/auth/register",
+        json={"username": "newuser", "password": "password123"}
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["username"] == "newuser"
+    assert "id" in data
+    assert "hashed_password" not in data
+
+async def test_register_duplicate_user(client: AsyncClient):
+    user_data = {"username": "uniqueuser", "password": "password123"}
+    await client.post("/api/v1/auth/register", json=user_data)
+    response = await client.post("/api/v1/auth/register", json=user_data)
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Username already taken"
+
+async def test_login_success(client: AsyncClient):
+    user_data = {"username": "loginuser", "password": "password123"}
+    await client.post("/api/v1/auth/register", json=user_data)
+    response = await client.post("/api/v1/auth/login", data=user_data)
+    assert response.status_code == 200
+    assert "access_token" in response.json()
+    assert response.json()["token_type"] == "bearer"
+
+
+=== FILE: ./tests/__init__.py ===
+
+
+=== FILE: ./tests/test_tasks.py ===
+# ФАЙЛ: ./tests/test_tasks.py
+import pytest
+from httpx import AsyncClient
+
+async def test_create_task(authorized_client: AsyncClient):
+    task_data = {"title": "Buy groceries", "description": "Milk", "is_done": False}
+    response = await authorized_client.post("/api/v1/tasks/", json=task_data)
+    assert response.status_code == 200
+    assert response.json()["title"] == "Buy groceries"
+    assert response.json()["owner_id"] is not None 
+
+async def test_get_tasks_empty(authorized_client: AsyncClient):
+    response = await authorized_client.get("/api/v1/tasks/")
+    assert response.status_code == 200
+    assert response.json() == []
+
+async def test_get_tasks_cache_and_db(authorized_client: AsyncClient):
+    await authorized_client.post("/api/v1/tasks/", json={"title": "Task 1", "description": "D1", "is_done": False})
+    await authorized_client.post("/api/v1/tasks/", json={"title": "Task 2", "description": "D2", "is_done": False})
+    
+    response_1 = await authorized_client.get("/api/v1/tasks/")
+    assert response_1.status_code == 200
+    assert len(response_1.json()) == 2
+    
+    response_2 = await authorized_client.get("/api/v1/tasks/")
+    assert response_2.status_code == 200
+    assert len(response_2.json()) == 2
+
+async def test_create_task_unauthorized(client: AsyncClient):
+    response = await client.post("/api/v1/tasks/", json={"title": "Hacker task", "description": "Attempt", "is_done": False})
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Not authenticated"
+
+
+=== FILE: ./tests/test_uploads.py ===
+# ФАЙЛ: ./tests/test_uploads.py
+import os
+import pytest
+from httpx import AsyncClient
+
+@pytest.fixture(autouse=True)
+def override_upload_dir(tmp_path, monkeypatch):
+    import app.infrastructure.storage.local_storage
+    monkeypatch.setattr(app.infrastructure.storage.local_storage, "UPLOAD_DIR", str(tmp_path))
+    yield
+
+async def test_upload_valid_png(authorized_client: AsyncClient):
+    task_response = await authorized_client.post("/api/v1/tasks/", json={"title": "Design", "description": "Logo", "is_done": False})
+    task_id = task_response.json()["id"]
+
+    valid_png_signature = b"\x89PNG\r\n\x1a\n"
+    fake_image_content = valid_png_signature + b"fake_pixel_data_here"
+    files = {"file": ("logo.png", fake_image_content, "image/png")}
+
+    response = await authorized_client.post(f"/api/v1/tasks/{task_id}/upload", files=files)
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["original_name"] == "logo.png"
+    assert data["size"] == len(fake_image_content)
+
+async def test_upload_spoofed_file_magic_bytes_protection(authorized_client: AsyncClient):
+    task_response = await authorized_client.post("/api/v1/tasks/", json={"title": "Hack", "description": "Sec", "is_done": False})
+    task_id = task_response.json()["id"]
+
+    malicious_content = b"import os; os.system('rm -rf /')"
+    files = {"file": ("exploit.jpg", malicious_content, "image/jpeg")}
+
+    response = await authorized_client.post(f"/api/v1/tasks/{task_id}/upload", files=files)
+    assert response.status_code == 400
+    assert "Invalid file signature" in response.json()["detail"]
+
+async def test_upload_to_others_task(authorized_client: AsyncClient, client: AsyncClient):
+    await client.post("/api/v1/auth/register", json={"username": "victim", "password": "123"})
+    login_resp = await client.post("/api/v1/auth/login", data={"username": "victim", "password": "123"})
+    victim_token = login_resp.json()["access_token"]
+    
+    task_resp = await client.post("/api/v1/tasks/", json={"title": "Victims task", "description": "Secret", "is_done": False}, headers={"Authorization": f"Bearer {victim_token}"})
+    victim_task_id = task_resp.json()["id"]
+
+    valid_png_signature = b"\x89PNG\r\n\x1a\n"
+    files = {"file": ("test.png", valid_png_signature, "image/png")}
+    
+    response = await authorized_client.post(f"/api/v1/tasks/{victim_task_id}/upload", files=files)
+    assert response.status_code == 403
+
+
+=== FILE: ./nginx/conf.d/default.conf ===
+upstream fastapi_backend {
+    server app:8000;
+}
+
+server {
+    listen 80;
+    server_name localhost;
+
+    client_max_body_size 50M;
+
+    # Статические файлы
+    location /uploads/ {
+        alias /app/uploads/;
+        expires 30d;
+        add_header Cache-Control "public";
+        access_log off;
+    }
+
+    # Проксируем всё остальное в FastAPI
+    location / {
+        proxy_pass http://fastapi_backend;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_read_timeout 120;
+        proxy_connect_timeout 60;
+
+        # --- НАСТРОЙКА WEBSOCKET ---
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "Upgrade";
+        # ------------------------------
+
+        # ❌ УДАЛИТЕ ПОВТОРЯЮЩИЕСЯ СТРОКИ НИЖЕ
+        # proxy_read_timeout 120;
+        # proxy_connect_timeout 60;
+    }
+}
+
+=== FILE: ./docker-compose.yml ===
+
+
+services:
+  db:
+    image: postgres:17-alpine
+    container_name: task_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: task_redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  app:
+    build: .
+    container_name: task_api
+    restart: unless-stopped
+    expose:
+      - "8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+    environment:
+      PYTHONPATH: /app
+      DATABASE_URL: ${DATABASE_URL}
+      SYNC_DATABASE_URL: ${SYNC_DATABASE_URL}
+      SECRET_KEY: ${SECRET_KEY}
+      ALGORITHM: ${ALGORITHM}
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      REDIS_URL: ${REDIS_URL}
+    volumes:
+      - ./uploads:/app/uploads
+      - ./logs:/app/logs
+
+  nginx:
+    image: nginx:alpine
+    container_name: task_nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/conf.d:/etc/nginx/conf.d
+      - ./uploads:/app/uploads:ro
+    depends_on:
+      - app
+
+volumes:
+  postgres_data:
+  redis_data:
+
+=== FILE: ./alembic/env.py ===
+import os
+import sys
+from logging.config import fileConfig
+
+# 1. СНАЧАЛА КОРРЕКТИРУЕМ ПУТИ PYTHON (Перенесено в самый верх)
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from sqlalchemy import engine_from_config, pool
+from alembic import context
+
+# 2. ИСПРАВЛЕННЫЕ ИМПОРТЫ ИЗ ВАШЕЙ СТРУКТУРЫ ПРОЕКТА
+from app.core.config import settings
+from app.infrastructure.db.database import Base  # Путь изменен на правильный
+from app.infrastructure.db import models  # Путь изменен для автогенерации моделей # noqa
+
+# this is the Alembic Config object
+config = context.config
+
+config.set_main_option("sqlalchemy.url", settings.SYNC_DATABASE_URL)
+
+# Interpret the config file for Python logging.
+if config.config_file_name is not None:
+    fileConfig(config.config_file_name)
+
+# target metadata for autogenerate
+target_metadata = Base.metadata
+
+
+def run_migrations_offline() -> None:
+    url = config.get_main_option("sqlalchemy.url")
+    context.configure(
+        url=url,
+        target_metadata=target_metadata,
+        literal_binds=True,
+        dialect_opts={"paramstyle": "named"},
+    )
+
+    with context.begin_transaction():
+        context.run_migrations()
+
+
+def run_migrations_online() -> None:
+    connectable = engine_from_config(
+        config.get_section(config.config_ini_section, {}),
+        prefix="sqlalchemy.",
+        poolclass=pool.NullPool,
+    )
+
+    with connectable.connect() as connection:
+        context.configure(
+            connection=connection, target_metadata=target_metadata
+        )
+
+        with context.begin_transaction():
+            context.run_migrations()
+
+
+if context.is_offline_mode():
+    run_migrations_offline()
+else:
+    run_migrations_online()
+
+
+=== FILE: ./alembic/versions/3f2bc8f36a71_add_attachments.py ===
+"""add attachments
+
+Revision ID: 3f2bc8f36a71
+Revises: f6a7cffd60c8
+Create Date: 2026-05-31 23:02:34.730114
+
+"""
+from typing import Sequence, Union
+
+from alembic import op
+import sqlalchemy as sa
+
+
+# revision identifiers, used by Alembic.
+revision: str = '3f2bc8f36a71'
+down_revision: Union[str, Sequence[str], None] = 'f6a7cffd60c8'
+branch_labels: Union[str, Sequence[str], None] = None
+depends_on: Union[str, Sequence[str], None] = None
+
+
+def upgrade() -> None:
+    """Upgrade schema."""
+    # ### commands auto generated by Alembic - please adjust! ###
+    op.create_table('attachments',
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('task_id', sa.Integer(), nullable=False),
+    sa.Column('stored_name', sa.String(), nullable=False),
+    sa.Column('original_name', sa.String(), nullable=False),
+    sa.Column('size', sa.Integer(), nullable=False),
+    sa.ForeignKeyConstraint(['task_id'], ['tasks.id'], ),
+    sa.PrimaryKeyConstraint('id')
+    )
+    op.create_index(op.f('ix_attachments_id'), 'attachments', ['id'], unique=False)
+    # ### end Alembic commands ###
+
+
+def downgrade() -> None:
+    """Downgrade schema."""
+    # ### commands auto generated by Alembic - please adjust! ###
+    op.drop_index(op.f('ix_attachments_id'), table_name='attachments')
+    op.drop_table('attachments')
+    # ### end Alembic commands ###
+
+
+=== FILE: ./alembic/versions/f6a7cffd60c8_initial.py ===
+"""initial
+
+Revision ID: f6a7cffd60c8
+Revises: 
+Create Date: 2026-05-20 16:25:51.097636
+
+"""
+from typing import Sequence, Union
+
+from alembic import op
+import sqlalchemy as sa
+
+
+# revision identifiers, used by Alembic.
+revision: str = 'f6a7cffd60c8'
+down_revision: Union[str, Sequence[str], None] = None
+branch_labels: Union[str, Sequence[str], None] = None
+depends_on: Union[str, Sequence[str], None] = None
+
+
+def upgrade() -> None:
+    """Upgrade schema."""
+    # ### commands auto generated by Alembic - please adjust! ###
+    op.create_table('users',
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('username', sa.String(), nullable=False),
+    sa.Column('hashed_password', sa.String(), nullable=False),
+    sa.PrimaryKeyConstraint('id'),
+    sa.UniqueConstraint('username')
+    )
+    op.create_index(op.f('ix_users_id'), 'users', ['id'], unique=False)
+    op.create_table('tasks',
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('title', sa.String(), nullable=False),
+    sa.Column('description', sa.String(), nullable=False),
+    sa.Column('is_done', sa.Boolean(), nullable=False),
+    sa.Column('owner_id', sa.Integer(), nullable=False),
+    sa.ForeignKeyConstraint(['owner_id'], ['users.id'], ),
+    sa.PrimaryKeyConstraint('id')
+    )
+    op.create_index(op.f('ix_tasks_id'), 'tasks', ['id'], unique=False)
+    # ### end Alembic commands ###
+
+
+def downgrade() -> None:
+    """Downgrade schema."""
+    # ### commands auto generated by Alembic - please adjust! ###
+    op.drop_index(op.f('ix_tasks_id'), table_name='tasks')
+    op.drop_table('tasks')
+    op.drop_index(op.f('ix_users_id'), table_name='users')
+    op.drop_table('users')
+    # ### end Alembic commands ###
+
+
