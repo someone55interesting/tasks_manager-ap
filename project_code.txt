@@ -1,4 +1,4 @@
-=== FILE: ./app/core/config.py ===
+===== FILE: ./app/core/config.py =====
 # ФАЙЛ: app/core/config.py
 import os
 from pydantic import ConfigDict
@@ -21,7 +21,7 @@ settings = Settings()
 
 
 
-=== FILE: ./app/core/logger.py ===
+===== FILE: ./app/core/logger.py =====
 # ФАЙЛ: app/core/logger.py
 import logging
 from logging.config import dictConfig
@@ -39,7 +39,7 @@ logger = logging.getLogger("app")
 
 
 
-=== FILE: ./app/core/rate_limit.py ===
+===== FILE: ./app/core/rate_limit.py =====
 # ФАЙЛ: app/core/rate_limit.py
 from fastapi import HTTPException, Request
 from app.infrastructure.cache.redis_service import redis_client
@@ -64,15 +64,27 @@ class RateLimiter:
         await rate_limit(key=key, limit=self.limit, window=self.window)
 
 
-=== FILE: ./app/__init__.py ===
+===== FILE: ./app/__init__.py =====
 
 
-=== FILE: ./app/schemas.py ===
+===== FILE: ./app/schemas.py =====
 # ФАЙЛ: app/schemas.py
 from pydantic import BaseModel, ConfigDict
 
 class TaskCreate(BaseModel): title: str; description: str; is_done: bool = False
-class TaskUpdate(BaseModel): title: str | None = None; description: str | None = None; is_done: bool | None = None
+class TaskUpdate(BaseModel):
+    title: str | None = None
+    description: str | None = None
+    is_done: bool | None = None
+
+    model_config = {
+        "json_schema_extra": {
+            "example": {
+                "is_done": True
+            }
+        }
+    }
+    
 class TaskResponse(BaseModel):
     id: int; title: str; description: str; is_done: bool; owner_id: int
     model_config = ConfigDict(from_attributes=True)
@@ -83,7 +95,7 @@ class Token(BaseModel): access_token: str; token_type: str
 class AttachmentResponse(BaseModel): id: int; task_id: int; original_name: str; stored_name: str; size: int
 
 
-=== FILE: ./app/workers/tasks.py ===
+===== FILE: ./app/workers/tasks.py =====
 from app.core.celery import celery_app
 import time
 
@@ -94,7 +106,7 @@ def long_task():
     print("task finished...")
     return "Done"
 
-=== FILE: ./app/application/interfaces.py ===
+===== FILE: ./app/application/interfaces.py =====
 # ФАЙЛ: app/application/interfaces.py
 from typing import Protocol
 from app.domain.entities import TaskEntity, UserEntity, AttachmentEntity
@@ -129,7 +141,7 @@ class TokenService(Protocol):
     def decode_token(self, token: str) -> dict: ...
 
 
-=== FILE: ./app/application/use_cases/auth.py ===
+===== FILE: ./app/application/use_cases/auth.py =====
 # ФАЙЛ: app/application/use_cases/auth.py
 from dataclasses import dataclass
 from app.domain.entities import UserEntity
@@ -169,7 +181,7 @@ class LoginUserUseCase:
         return self.token_service.create_access_token({"sub": str(user.id)})
 
 
-=== FILE: ./app/application/use_cases/tasks.py ===
+===== FILE: ./app/application/use_cases/tasks.py =====
 # ФАЙЛ: app/application/use_cases/tasks.py
 import json
 from dataclasses import dataclass
@@ -234,7 +246,7 @@ class TaskUseCases:
         return await self.task_repo.add_attachment(attachment)
 
 
-=== FILE: ./app/main.py ===
+===== FILE: ./app/main.py =====
 # ФАЙЛ: app/main.py
 from fastapi import FastAPI, Request, APIRouter
 from contextlib import asynccontextmanager
@@ -267,7 +279,7 @@ app = FastAPI(lifespan=lifespan)
 app.add_exception_handler(DomainException, domain_exception_handler)
 
 app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=["127.0.0.1", "nginx"])
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver", "85.198.65.93"])
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
 @app.middleware("http")
@@ -305,7 +317,7 @@ app.include_router(api_v1_router)
 app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
 
 
-=== FILE: ./app/infrastructure/background/celery_app.py ===
+===== FILE: ./app/infrastructure/background/celery_app.py =====
 # ФАЙЛ: app/infrastructure/background/celery_app.py
 from celery import Celery
 from app.core.config import settings
@@ -324,7 +336,7 @@ def long_task():
     return "Done"
 
 
-=== FILE: ./app/infrastructure/background/fastapi_tasks.py ===
+===== FILE: ./app/infrastructure/background/fastapi_tasks.py =====
 # ФАЙЛ: app/infrastructure/background/fastapi_tasks.py
 from app.core.config import settings
 from app.core.logger import logger
@@ -338,7 +350,7 @@ def save_tasks_log(task_id: int, user_id: int):
     except Exception:
         logger.exception("Error writing task log")
 
-=== FILE: ./app/infrastructure/websocket/manager.py ===
+===== FILE: ./app/infrastructure/websocket/manager.py =====
 
 # ФАЙЛ: app/infrastructure/websocket/manager.py
 from fastapi import WebSocket
@@ -360,7 +372,7 @@ class ConnectionManager:
 manager = ConnectionManager()
 
 
-=== FILE: ./app/infrastructure/cache/redis_service.py ===
+===== FILE: ./app/infrastructure/cache/redis_service.py =====
 # ФАЙЛ: app/infrastructure/cache/redis_service.py
 import redis.asyncio as redis
 from app.core.config import settings
@@ -388,7 +400,7 @@ class RedisCacheService(CacheService):
             logger.info(f"Cache invalidated for user {user_id}. Cleared {len(keys)} keys.")
 
 
-=== FILE: ./app/infrastructure/security/jwt_auth.py ===
+===== FILE: ./app/infrastructure/security/jwt_auth.py =====
 # ФАЙЛ: app/infrastructure/security/jwt_auth.py
 from datetime import datetime, timedelta, timezone
 from jose import JWTError, jwt
@@ -413,7 +425,7 @@ class JoseTokenService(TokenService):
         return jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
 
 
-=== FILE: ./app/infrastructure/storage/local_storage.py ===
+===== FILE: ./app/infrastructure/storage/local_storage.py =====
 # ФАЙЛ: app/infrastructure/storage/local_storage.py
 import os
 import uuid
@@ -472,7 +484,7 @@ class LocalStorageService(StorageService):
         return stored_name, total_size
 
 
-=== FILE: ./app/infrastructure/db/models.py ===
+===== FILE: ./app/infrastructure/db/models.py =====
 # ФАЙЛ: app/infrastructure/db/models.py
 from sqlalchemy import Column, Integer, String, Boolean, ForeignKey
 from sqlalchemy.orm import relationship
@@ -505,7 +517,7 @@ class Attachment(Base):
     task = relationship("Task", back_populates="attachments")
 
 
-=== FILE: ./app/infrastructure/db/database.py ===
+===== FILE: ./app/infrastructure/db/database.py =====
 
 # ФАЙЛ: app/infrastructure/db/database.py
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
@@ -521,7 +533,7 @@ async def get_db():
         yield db
 
 
-=== FILE: ./app/infrastructure/db/repositories.py ===
+===== FILE: ./app/infrastructure/db/repositories.py =====
 # ФАЙЛ: app/infrastructure/db/repositories.py
 from sqlalchemy import select, desc
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -602,7 +614,7 @@ class SQLAlchemyTaskRepository(TaskRepository):
         return attachment
 
 
-=== FILE: ./app/domain/exceptions.py ===
+===== FILE: ./app/domain/exceptions.py =====
 # ФАЙЛ: app/domain/exceptions.py
 class DomainException(Exception): pass
 class TaskNotFoundError(DomainException): pass
@@ -612,7 +624,7 @@ class FileTooLargeError(DomainException): pass
 class UserAlreadyExistsError(DomainException): pass
 class InvalidCredentialsError(DomainException): pass
 
-=== FILE: ./app/domain/entities.py ===
+===== FILE: ./app/domain/entities.py =====
 # ФАЙЛ: app/domain/entities.py
 from dataclasses import dataclass, field
 from .exceptions import AccessDeniedError
@@ -645,7 +657,7 @@ class TaskEntity:
             raise AccessDeniedError("Access denied")
 
 
-=== FILE: ./app/presentation/api/auth.py ===
+===== FILE: ./app/presentation/api/auth.py =====
 # ФАЙЛ: app/presentation/api/auth.py
 from typing import Annotated
 from fastapi import APIRouter, Depends
@@ -671,7 +683,7 @@ async def login(repo: UserRepoDep, pwd: PwdServiceDep, tk: TokenServiceDep, form
     return {"access_token": token, "token_type": "bearer"}
 
 
-=== FILE: ./app/presentation/api/tasks.py ===
+===== FILE: ./app/presentation/api/tasks.py =====
 # ФАЙЛ: app/presentation/api/tasks.py
 from fastapi import APIRouter, Query, UploadFile, File, BackgroundTasks
 from app.schemas import TaskCreate, TaskUpdate, TaskResponse, AttachmentResponse
@@ -719,7 +731,7 @@ async def upload_file(task_id: int, current_user: CurrentUser, uc: TaskUCDep, fi
     return await uc.upload_attachment(task_id, current_user.id, file.filename, file)
 
 
-=== FILE: ./app/presentation/api/echo.py ===
+===== FILE: ./app/presentation/api/echo.py =====
 # ФАЙЛ: app/presentation/api/echo.py
 import asyncio
 from fastapi import APIRouter, Query
@@ -741,7 +753,7 @@ async def get_tasks(
     return await repo.get_by_owner(current_user.id, skip, limit, is_done, q)
 
 
-=== FILE: ./app/presentation/api/websocket.py ===
+===== FILE: ./app/presentation/api/websocket.py =====
 # ФАЙЛ: app/presentation/api/websocket.py
 from fastapi import APIRouter, WebSocket, Depends
 from app.infrastructure.websocket.manager import manager
@@ -767,7 +779,7 @@ async def websocket_endpoint(websocket: WebSocket, current_user: UserEntity | No
         manager.disconnect(websocket)
 
 
-=== FILE: ./app/presentation/exceptions.py ===
+===== FILE: ./app/presentation/exceptions.py =====
 # ФАЙЛ: app/presentation/exceptions.py
 from fastapi import Request
 from fastapi.responses import JSONResponse
@@ -798,7 +810,7 @@ async def domain_exception_handler(request: Request, exc: DomainException):
     return JSONResponse(status_code=status_code, content={"detail": str(exc)})
 
 
-=== FILE: ./app/presentation/dependencies.py ===
+===== FILE: ./app/presentation/dependencies.py =====
 # ФАЙЛ: app/presentation/dependencies.py
 from typing import Annotated
 from fastapi import Depends, HTTPException, Query
@@ -869,7 +881,7 @@ async def get_ws_current_user(
         return None
 
 
-=== FILE: ./pytest.ini ===
+===== FILE: ./pytest.ini =====
 # ФАЙЛ: ./pytest.ini
 [pytest]
 asyncio_mode = auto
@@ -882,7 +894,7 @@ filterwarnings =
     ignore::DeprecationWarning
 
 
-=== FILE: ./alembic.ini ===
+===== FILE: ./alembic.ini =====
 # A generic, single database configuration.
 
 [alembic]
@@ -1034,7 +1046,7 @@ format = %(levelname)-5.5s [%(name)s] %(message)s
 datefmt = %H:%M:%S
 
 
-=== FILE: ./Dockerfile ===
+===== FILE: ./Dockerfile =====
 FROM python:3.13.2-slim
 
 WORKDIR /app
@@ -1058,8 +1070,7 @@ USER appuser
 
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
 
-=== FILE: ./tests/conftest.py ===
-# ФАЙЛ: ./tests/conftest.py
+===== FILE: ./tests/conftest.py =====
 import pytest
 import pytest_asyncio
 from httpx import AsyncClient, ASGITransport
@@ -1112,8 +1123,8 @@ async def client(db_session):
          patch("app.core.rate_limit.redis_client", fake_redis), \
          patch("app.main.redis_client", fake_redis):
          
-        # ASGITransport нужен для корректного тестирования FastAPI через httpx
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+        # Используем localhost вместо test, чтобы не срабатывал TrustedHostMiddleware
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as ac:
             yield ac
             
     app.dependency_overrides.clear()
@@ -1121,13 +1132,13 @@ async def client(db_session):
 # 4. Вспомогательная фикстура: авторизованный клиент
 @pytest_asyncio.fixture(scope="function")
 async def authorized_client(client: AsyncClient):
-    # Регистрируем пользователя
+    # Регистрируем пользователя с учетом версионирования API /api/v1
     user_data = {"username": "testuser", "password": "securepassword"}
-    await client.post("/auth/register", json=user_data)
+    await client.post("/api/v1/auth/register", json=user_data)
     
-    # Логинимся
+    # Логинимся с учетом версионирования API /api/v1
     login_response = await client.post(
-        "/auth/login", 
+        "/api/v1/auth/login", 
         data={"username": "testuser", "password": "securepassword"}
     )
     token = login_response.json()["access_token"]
@@ -1137,7 +1148,7 @@ async def authorized_client(client: AsyncClient):
     return client
 
 
-=== FILE: ./tests/test_auth.py ===
+===== FILE: ./tests/test_auth.py =====
  # ФАЙЛ: ./tests/test_auth.py
 import pytest
 from httpx import AsyncClient
@@ -1169,10 +1180,10 @@ async def test_login_success(client: AsyncClient):
     assert response.json()["token_type"] == "bearer"
 
 
-=== FILE: ./tests/__init__.py ===
+===== FILE: ./tests/__init__.py =====
 
 
-=== FILE: ./tests/test_tasks.py ===
+===== FILE: ./tests/test_tasks.py =====
 # ФАЙЛ: ./tests/test_tasks.py
 import pytest
 from httpx import AsyncClient
@@ -1207,7 +1218,7 @@ async def test_create_task_unauthorized(client: AsyncClient):
     assert response.json()["detail"] == "Not authenticated"
 
 
-=== FILE: ./tests/test_uploads.py ===
+===== FILE: ./tests/test_uploads.py =====
 # ФАЙЛ: ./tests/test_uploads.py
 import os
 import pytest
@@ -1260,7 +1271,7 @@ async def test_upload_to_others_task(authorized_client: AsyncClient, client: Asy
     assert response.status_code == 403
 
 
-=== FILE: ./nginx/conf.d/default.conf ===
+===== FILE: ./nginx/conf.d/default.conf =====
 upstream fastapi_backend {
     server app:8000;
 }
@@ -1302,7 +1313,76 @@ server {
     }
 }
 
-=== FILE: ./docker-compose.yml ===
+===== FILE: ./.github/workflows/ci.yml =====
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    # Поднимаем сервисы PostgreSQL и Redis для интеграционных тестов
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: test_db
+        ports:
+          - 5432:5432
+        # Гарантируем, что Postgres полностью запустился перед стартом тестов
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run tests
+        env:
+          # Передаем переменные, которые требует pydantic-settings
+          DATABASE_URL: postgresql+asyncpg://test_user:test_password@localhost:5432/test_db
+          SYNC_DATABASE_URL: postgresql+psycopg2://test_user:test_password@localhost:5432/test_db
+          SECRET_KEY: temporary_ci_secret_key_that_is_long_enough_for_validation
+          ALGORITHM: HS256
+          ACCESS_TOKEN_EXPIRE_MINUTES: 30
+          REDIS_URL: redis://localhost:6379/0
+        run: |
+          pytest
+
+
+===== FILE: ./docker-compose.yml =====
 
 
 services:
@@ -1379,7 +1459,7 @@ volumes:
   postgres_data:
   redis_data:
 
-=== FILE: ./alembic/env.py ===
+===== FILE: ./alembic/env.py =====
 import os
 import sys
 from logging.config import fileConfig
@@ -1443,7 +1523,7 @@ else:
     run_migrations_online()
 
 
-=== FILE: ./alembic/versions/3f2bc8f36a71_add_attachments.py ===
+===== FILE: ./alembic/versions/3f2bc8f36a71_add_attachments.py =====
 """add attachments
 
 Revision ID: 3f2bc8f36a71
@@ -1488,7 +1568,7 @@ def downgrade() -> None:
     # ### end Alembic commands ###
 
 
-=== FILE: ./alembic/versions/f6a7cffd60c8_initial.py ===
+===== FILE: ./alembic/versions/f6a7cffd60c8_initial.py =====
 """initial
 
 Revision ID: f6a7cffd60c8

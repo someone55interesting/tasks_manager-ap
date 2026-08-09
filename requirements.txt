@@ -63,3 +63,4 @@ wcwidth==0.8.2
 websockets==16.1.1
 Werkzeug==3.1.6
 aiofiles==24.1.0
+aiosqlite==0.21.0
