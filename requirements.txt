@@ -42,6 +42,8 @@ pygame==2.6.1
 Pygments==2.20.0
 pytest==9.0.3
 pytest-asyncio
+httpx
+fakeredis
 python-dateutil==2.9.0.post0
 python-dotenv==1.2.2
 python-jose==3.5.0
