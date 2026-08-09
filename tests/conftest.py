@@ -1,4 +1,3 @@
-# ФАЙЛ: ./tests/conftest.py
 import pytest
 import pytest_asyncio
 from httpx import AsyncClient, ASGITransport
@@ -51,8 +50,8 @@ async def client(db_session):
          patch("app.core.rate_limit.redis_client", fake_redis), \
          patch("app.main.redis_client", fake_redis):
          
-        # ASGITransport нужен для корректного тестирования FastAPI через httpx
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+        # Используем localhost вместо test, чтобы не срабатывал TrustedHostMiddleware
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as ac:
             yield ac
             
     app.dependency_overrides.clear()
@@ -60,13 +59,13 @@ async def client(db_session):
 # 4. Вспомогательная фикстура: авторизованный клиент
 @pytest_asyncio.fixture(scope="function")
 async def authorized_client(client: AsyncClient):
-    # Регистрируем пользователя
+    # Регистрируем пользователя с учетом версионирования API /api/v1
     user_data = {"username": "testuser", "password": "securepassword"}
-    await client.post("/auth/register", json=user_data)
+    await client.post("/api/v1/auth/register", json=user_data)
     
-    # Логинимся
+    # Логинимся с учетом версионирования API /api/v1
     login_response = await client.post(
-        "/auth/login", 
+        "/api/v1/auth/login", 
         data={"username": "testuser", "password": "securepassword"}
     )
     token = login_response.json()["access_token"]
