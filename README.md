@@ -95,12 +95,4 @@ The test suite covers:
  * Task CRUD operations (including Redis cache hit/miss validation).
  * File uploads (successful uploads and rejection of files with spoofed signatures).
  * Security and authorization boundaries (e.g., preventing access to other users' resources).
-Designed and built with a focus on code quality, scalability, and modern backend engineering standards.
-
-### Как это использовать на GitHub:
-1. Создай файл `README.md` и вставь туда этот английский текст.
-2. Создай файл `README_RU.md` и вставь туда русский текст из моего предыдущего сообщения.
-3. Сделай коммит и отправь на GitHub. 
-
-Теперь иностранные HR или автоматические сканеры увидят крутой международный профиль, а российский лид с удовольствием кликнет на бейдж "Читать на русском языке" и прочтет всё на родном языке.
-
+Designed and built with a focus on code quality, scalability, and modern backend engineering standards
