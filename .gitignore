@@ -1,1 +1,10 @@
+# Local configuration and Python environments
 .env
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Runtime data
+logs/
+uploads/

@@ -31,7 +31,7 @@ class TaskUseCases:
         
         tasks = await self.task_repo.get_by_owner(user_id, skip, limit, is_done, q)
         tasks_data = [{"id": t.id, "title": t.title, "description": t.description, "is_done": t.is_done, "owner_id": t.owner_id} for t in tasks]
-        await self.cache.set_tasks(cache_key, json.dumps(tasks_data), ttl=300)
+        await self.cache.set_tasks(cache_key, json.dumps(tasks_data), ttl=60)
         return tasks_data
 
     async def get_task(self, task_id: int, user_id: int) -> TaskEntity:

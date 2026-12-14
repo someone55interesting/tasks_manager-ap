@@ -30,3 +30,30 @@ async def test_create_task_unauthorized(client: AsyncClient):
     response = await client.post("/api/v1/tasks/", json={"title": "Hacker task", "description": "Attempt", "is_done": False})
     assert response.status_code == 401
     assert response.json()["detail"] == "Not authenticated"
+
+
+async def test_tasks_keep_working_during_cache_connection_failure(authorized_client, monkeypatch):
+    from redis.exceptions import ConnectionError
+
+    from app.infrastructure.cache import redis_service
+
+    class UnavailableCache:
+        async def get(self, key):
+            raise ConnectionError("Cache unavailable")
+
+        async def set(self, *args, **kwargs):
+            raise ConnectionError("Cache unavailable")
+
+        def scan_iter(self, **kwargs):
+            raise ConnectionError("Cache unavailable")
+
+    monkeypatch.setattr(redis_service, "redis_client", UnavailableCache())
+
+    response = await authorized_client.post(
+        "/api/v1/tasks/",
+        json={"title": "Saved during outage", "description": "Check the database fallback"},
+    )
+    assert response.status_code == 200
+    tasks = await authorized_client.get("/api/v1/tasks/")
+    assert tasks.status_code == 200
+    assert [task["title"] for task in tasks.json()] == ["Saved during outage"]

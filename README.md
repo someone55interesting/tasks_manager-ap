@@ -1,98 +1,43 @@
+# Task Manager API
 
-# 🚀 FastAPI Clean Architecture Task Manager
+A FastAPI service for personal task lists. Create an account, sign in, and manage your tasks and image attachments through a versioned REST API.
 
-🇷🇺 *[Читать на русском языке](README_RU.md)*
+[Русская документация](README_RU.md) · [API routes](app/presentation/api/) · [Integration tests](tests/)
 
-![Python](https://img.shields.io/badge/Python-3.12+-3776AB?style=for-the-badge&logo=python)
-![FastAPI](https://img.shields.io/badge/FastAPI-005571?style=for-the-badge&logo=fastapi)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL-316192?style=for-the-badge&logo=postgresql)
-![Redis](https://img.shields.io/badge/Redis-DC382D?style=for-the-badge&logo=redis)
-![Docker](https://img.shields.io/badge/Docker-2496ED?style=for-the-badge&logo=docker)
-![SQLAlchemy](https://img.shields.io/badge/SQLAlchemy_2.0-D71F00?style=for-the-badge&logo=sqlalchemy)
+## Run with Docker Compose
 
-This project is a modern, robust backend service for task management, built with a strict adherence to **Clean Architecture (Hexagonal Architecture)** principles. 
+```bash
+cp .env.example .env
+# Replace SECRET_KEY in .env with a random value, for example from openssl rand -hex 32.
+docker compose up --build
+```
 
-It is designed as a production-ready showcase of modern backend development practices, emphasizing separation of concerns, security, advanced database usage, caching, and comprehensive testing.
+Open [Swagger UI](http://localhost/docs). The API container runs Alembic migrations during startup. The `/api/v1` routes are served through Nginx on port 80.
 
----
+1. Register with `POST /api/v1/auth/register`.
+2. Log in using the OAuth2 form at `POST /api/v1/auth/login`.
+3. Use the access token to create, filter, update, and delete tasks. Upload PNG, JPEG, or WebP attachments up to 5 MB.
 
-## ✨ Key Features & Architecture
+## Code map
 
-* 🏗 **Clean Architecture:** Business logic is entirely isolated from frameworks and databases via interfaces (`Protocol`). The project is cleanly divided into Domain, Application, Infrastructure, and Presentation layers.
-* 🛡 **Advanced Security:**
-  * JWT-based authentication using the modern `pwdlib` library.
-  * Secure file uploads: Validation is performed at the byte level (**Magic Bytes** checking) rather than relying on easily spoofable file extensions.
-  * API Rate Limiting to prevent DDoS and brute-force attacks (backed by Redis).
-* ⚡ **High Performance:** 
-  * Fully asynchronous stack (FastAPI, SQLAlchemy 2.0, asyncpg).
-  * Smart caching for task lists using **Redis** with automatic cache invalidation upon data mutations.
-* 🔌 **Real-time Communication:** Authenticated WebSocket server for bi-directional communication.
-* ⏳ **Background Processing:** Utilizes FastAPI's `BackgroundTasks` for lightweight operations (e.g., logging), with an established structural foundation for scaling up via **Celery**.
-* 🧹 **Global Error Handling:** Domain-level exceptions are caught globally, resulting in exceptionally clean API routers (no cluttered `try-except` blocks).
+- [Application](app/application/) defines task and authentication use cases and the interfaces they need.
+- [Infrastructure](app/infrastructure/) implements database persistence, Redis caching, local file storage, and JWT handling.
+- [Presentation](app/presentation/) connects FastAPI routes and dependencies to the use cases.
+- [Tests](tests/) cover authentication, tasks, caching, and file uploads with an in-memory SQLite database and FakeRedis.
 
----
+The task list is cached by user and query. Writes invalidate matching entries. The API can read from the database when Redis is unavailable. An entry that could not be invalidated expires after 60 seconds.
 
-## 🛠 Tech Stack
+## Run tests locally
 
-* **Web Framework:** FastAPI, Pydantic v2
-* **Database & ORM:** PostgreSQL, SQLAlchemy 2.0 (async), Alembic
-* **Caching & Rate Limiting:** Redis, aioredis
-* **Security:** Jose (JWT), pwdlib
-* **Testing:** Pytest, pytest-asyncio, aiosqlite (in-memory DB for tests), fakeredis
-* **Infrastructure:** Docker, Docker Compose, Nginx
+Python 3.12. Run from the repository root with a fresh virtual environment and the settings below.
 
----
-
-## 🚀 Quick Start (Docker)
-
-### 1. Environment Setup
-Clone the repository and create a `.env` file in the root directory (next to `docker-compose.yml`):
-
-```ini
-DATABASE_URL=postgresql+asyncpg://postgres:password@db:5432/task_db
-SYNC_DATABASE_URL=postgresql+psycopg2://postgres:password@db:5432/task_db
-REDIS_URL=redis://redis:6379/0
-
-SECRET_KEY=your_super_secret_key_here_change_in_production
-ALGORITHM=HS256
-ACCESS_TOKEN_EXPIRE_MINUTES=1440
-LOG_LEVEL=INFO
-
-2. Run the Application
-Start all services (Database, Redis, API, and Nginx reverse-proxy) with a single command:
-docker-compose up -d --build
-
-> Database migrations (alembic upgrade head) are automatically applied when the API container starts.
-> 
- * API Base URL: http://localhost:8000/api/v1/
- * Swagger UI Documentation: http://localhost:8000/docs
-📁 Project Structure
-Dependencies point strictly inwards towards the Domain layer, ensuring a highly decoupled and testable codebase:
-├── app/
-│   ├── domain/               # 🎯 Core: Entities and Domain Exceptions
-│   ├── application/          # ⚙️ Use Cases: Business logic and Interfaces (Ports)
-│   ├── infrastructure/       # 🔌 Adapters: Database, Redis, Local Storage implementations
-│   ├── presentation/         # 🌐 API: FastAPI Routers, Dependencies, WebSockets
-│   ├── core/                 # 🛠 Configuration, Logging, Rate Limiter
-│   └── schemas.py            # 📄 Pydantic schemas (Contracts)
-├── alembic/                  # Database migrations
-├── tests/                    # Integration and Unit tests
-├── nginx/                    # Reverse-proxy configuration
-└── docker-compose.yml        # Container orchestration
-
-🧪 Testing
-The project features a powerful testing environment. Integration tests run seamlessly without needing Docker by utilizing SQLite in-memory and FakeRedis.
-To run tests locally:
-# Install dependencies
-pip install -r requirements.txt
-pip install pytest pytest-asyncio fakeredis aiosqlite httpx
-
-# Run the test suite
-pytest tests/ -v
-
-The test suite covers:
- * Registration and authentication (including duplicate handling).
- * Task CRUD operations (including Redis cache hit/miss validation).
- * File uploads (successful uploads and rejection of files with spoofed signatures).
- * Security and authorization boundaries (e.g., preventing access to other users' resources).
-Designed and built with a focus on code quality, scalability, and modern backend engineering standards
+```bash
+python -m pip install -r requirements-dev.txt
+export DATABASE_URL=sqlite+aiosqlite:///:memory:
+export SYNC_DATABASE_URL=sqlite:///:memory:
+export SECRET_KEY=local-test-key-only-change-in-live-environments
+export ALGORITHM=HS256
+export ACCESS_TOKEN_EXPIRE_MINUTES=30
+export REDIS_URL=redis://localhost:6379/0
+python -m pytest -q
+```
